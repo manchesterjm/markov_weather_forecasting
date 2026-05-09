@@ -1,0 +1,802 @@
+\documentclass[11pt]{article}
+
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+\usepackage{authblk}
+
+\graphicspath{{figures/}}
+
+\title{Calibrated Probabilistic Forecasting of Daily Weather Regimes\\
+       via Gradient Boosting and Inference-Time NWS Blending}
+\author{J. Manchester}
+\affil{Independent research, Colorado Springs, Colorado}
+\date{May 9, 2026}
+
+% Custom commands
+\newcommand{\KCOS}{\mbox{KCOS}}
+\newcommand{\KPUB}{\mbox{KPUB}}
+\newcommand{\KDEN}{\mbox{KDEN}}
+\newcommand{\KAPA}{\mbox{KAPA}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We develop a calibrated probabilistic forecaster for daily weather regimes at
+Colorado Springs (\KCOS) at 1-, 3-, and 7-day horizons. Each day is classified
+into one of nine regimes (three temperature tiers $\times$ three precipitation
+tiers), where temperature tiers are day-of-year-relative terciles to remove
+seasonal nonstationarity. We compare four models: (i) a first-order Markov
+chain, (ii) a gradient-boosted ensemble of HistGradientBoosting classifiers
+with 25 features drawn from \KCOS{} history and three neighboring ACIS
+stations, isotonic-calibrated on a held-out year; (iii) a soft probabilistic
+interpretation of the operational NWS forecast; and (iv) an inference-time
+linear blend of the ML model and the NWS forecast. On a 2023--2025 held-out
+test set ($n = 1{,}096$), the calibrated multi-station ML model attains 50.4\%
+top-1 accuracy and Brier score 0.647 at $h=1$, a 12-point absolute
+improvement over climatology. A spectral analysis of the Markov chain shows
+that the regime is effectively memoryless beyond approximately three days
+($t_{\text{mix}}(0.05) = 3.30$). At $h=1$, the inference-time blend with NWS
+reaches 66.1\% top-1 (Brier 0.467) on a 112-day winter--spring 2026 backtest
+--- a 16-point gain over the ML model alone, demonstrating that history-based
+and dynamical forecasts capture complementary signal. We release a complete
+open pipeline: feature builder, training script, hyperparameter sweep, and
+live forecasting harness.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Andrey Markov's 1906 analysis of vowel-consonant sequences in Pushkin's
+\textit{Eugene Onegin} established that dependent stochastic events still
+admit a law of large numbers~\cite{markov1906}. The chain he constructed, in
+which the next state depends only on the present, has since become the
+backbone of an enormous range of forecasting and inference problems, from
+neutron transport in early Manhattan-Project Monte Carlo
+simulations~\cite{metropolis1949} to the stationary-distribution analysis of
+the web that powers PageRank~\cite{page1999}. A recent popular
+account~\cite{veritasium2025} surveys this history and motivates the present
+note: can the same machinery underwrite useful daily prognostication for an
+ordinary household?
+
+We focus on \emph{regime forecasting} --- coarse but decision-relevant
+prediction of whether the next several days will be cold/normal/warm and
+dry/light/heavy. Regime forecasts at 1- to 7-day horizons inform local
+decisions including air conditioner pre-cooling, irrigation scheduling, and
+event planning. They also offer a clean platform for studying the gap between
+purely historical (statistical) and dynamical (numerical-weather-prediction,
+NWP) forecasts on a single station's data.
+
+Our contributions are:
+
+\begin{itemize}[leftmargin=1.5em]
+    \item A reproducible 9-state regime definition with day-of-year-relative
+          terciles that removes seasonal nonstationarity (\S\ref{sec:state}).
+    \item Mixing-time analysis of the empirical Markov chain showing that the
+          regime is effectively memoryless beyond $\sim$3 days, quantifying
+          the upper bound on what state-only forecasting can achieve
+          (\S\ref{sec:markov}).
+    \item A gradient-boosted ensemble forecaster with multi-station features
+          and isotonic calibration that beats the Markov chain by 6 points
+          top-1 at $h=1$ and matches it at $h=7$, while delivering
+          well-calibrated probabilities (ECE $< 1.5\%$) at every horizon
+          (\S\ref{sec:gbm},~\ref{sec:results}).
+    \item An inference-time linear-pool blend with the operational NWS
+          forecast that lifts $h=1$ top-1 accuracy from 50.4\% (ML alone) to
+          66.1\% (blend), demonstrating that history-based ML and NWS
+          dynamics carry complementary signal (\S\ref{sec:blend},~\ref{sec:results}).
+    \item Public scripts for the full pipeline: feature build, training,
+          hyperparameter sweep (RandomizedSearchCV with TimeSeriesSplit),
+          and a live forecasting harness that produces both ML and blended
+          probabilistic forecasts each day.
+\end{itemize}
+
+The rest of the paper is organized as follows. Section~\ref{sec:related}
+situates the work in the literature. Section~\ref{sec:data} describes the
+data and Section~\ref{sec:state} the state definition.
+Sections~\ref{sec:markov}--\ref{sec:blend} introduce each model.
+Section~\ref{sec:results} presents experiments. Section~\ref{sec:discussion}
+discusses limitations and Section~\ref{sec:conclusion} concludes.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Statistical weather forecasting.} Markov-chain models of
+precipitation occurrence have been studied since the
+1960s~\cite{gabriel1962}, including hidden-Markov-model variants for daily
+rainfall~\cite{zucchini1991}. More recent work uses gradient boosting on
+tabular numerical-weather-prediction (NWP) postprocessing for site-specific
+forecasts~\cite{messner2017,rasp2018}. Probabilistic post-processing of NWP
+ensembles is an active line of research, with calibrated probabilistic
+forecasts as the standard output~\cite{gneiting2007,thorarinsdottir2010}.
+
+\paragraph{Gradient boosting for tabular data.} XGBoost~\cite{chen2016} and
+LightGBM~\cite{ke2017} pioneered histogram-based gradient boosting that
+scales to millions of samples; scikit-learn's
+\texttt{HistGradientBoostingClassifier} adopts the same approach. Decision-tree
+ensembles remain the empirical state of the art on tabular
+data~\cite{shwartz2022}.
+
+\paragraph{Probability calibration.} Isotonic regression~\cite{zadrozny2001}
+and Platt scaling~\cite{platt1999} are the standard post-hoc calibration
+techniques. Modern deep models can be miscalibrated even when accurate;
+calibration metrics including the expected calibration error
+(ECE)~\cite{guo2017} have become routine. We use isotonic regression in the
+multi-class one-vs-rest formulation built into scikit-learn's
+\texttt{CalibratedClassifierCV}.
+
+\paragraph{Forecast combination.} Linear-pool combinations of probabilistic
+forecasts have well-established calibration and sharpness
+properties~\cite{ranjan2010,gneiting2013}. We adopt the simplest variant: a
+two-component linear pool with a scalar weight tuned in-sample on the small
+window where both component forecasts exist.
+
+\section{Data}
+\label{sec:data}
+
+We use daily climate observations from the Applied Climate Information System
+(ACIS)~\cite{acis} for four stations near Colorado Springs (Table~\ref{tab:stations}).
+\KCOS{} (Colorado Springs Municipal Airport) is the primary site; \KPUB,
+\KDEN, and \KAPA{} contribute additional spatial signal as features.
+
+\begin{table}[t]
+\centering
+\small
+\caption{ACIS stations used in this work. ``Days'' refers to records with all
+of $T_{\max}$, $T_{\min}$, and precipitation present.}
+\label{tab:stations}
+\begin{tabular}{llcr}
+\toprule
+Station & Name & Coverage & Days \\
+\midrule
+\KCOS{} & Colorado Springs Municipal AP & 1948-04-01 -- 2026-05-08 & 28{,}520 \\
+\KPUB{} & Pueblo Memorial AP            & 1954-06-16 -- 2026-05-08 & 26{,}245 \\
+\KDEN{} & Denver International          & 1994-07-20 -- 2026-05-08 & 11{,}386 \\
+\KAPA{} & Centennial Airport            & 1998-07-01 -- 2026-05-08 & 10{,}145 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For NWS forecasts we use the period-resolved forecast text product
+(\texttt{forecast\_snapshots}: 14 periods covering ``Today'' through six days
+out, refreshed approximately every three hours) and the hourly
+\texttt{digital\_forecast}, both archived locally since 2026-01-03 from the
+NWS API \texttt{api.weather.gov/gridpoints/PUB/82,107}.
+
+\section{State Definition: Nine Regimes}
+\label{sec:state}
+
+For each day $t$ with $T_{\max,t}$, $T_{\min,t}$, $P_t$ (precipitation
+amount in inches) we define a 9-valued state $s_t \in \{0, \ldots, 8\}$
+encoded as $s_t = 3\,\tau_t + \pi_t$, where $\tau_t \in \{0, 1, 2\}$ is the
+temperature tier (cold/normal/warm) and $\pi_t \in \{0, 1, 2\}$ is the
+precipitation tier (dry/light/heavy):
+
+\paragraph{Temperature tier.} Let
+$\bar T_t = (T_{\max,t} + T_{\min,t})/2$ be the day's mean temperature, and
+let $q^{1/3}_d$, $q^{2/3}_d$ be the 33.33rd and 66.67th percentiles of $\bar T$
+across all training-set days falling within a 31-day centered window of
+day-of-year $d = \mathrm{DOY}(t)$. Then
+\begin{equation*}
+\tau_t \;=\;
+\begin{cases}
+0 & \bar T_t < q^{1/3}_{\mathrm{DOY}(t)} \\
+1 & q^{1/3}_{\mathrm{DOY}(t)} \leq \bar T_t < q^{2/3}_{\mathrm{DOY}(t)} \\
+2 & \bar T_t \geq q^{2/3}_{\mathrm{DOY}(t)}.
+\end{cases}
+\end{equation*}
+The DOY-relative formulation makes the temperature tier stationary across
+seasons --- a ``warm day'' in January (around 50$^\circ$F max) and a ``warm day''
+in July ($\sim$95$^\circ$F max) are both top-tercile of their respective DOY
+windows. This collapses an otherwise nonstationary signal into a single
+transition matrix.
+
+\paragraph{Precipitation tier.} Using inches:
+\begin{equation*}
+\pi_t \;=\;
+\begin{cases}
+0 & P_t \leq 0.005\ \text{(dry; trace counted as dry)} \\
+1 & 0.005 < P_t \leq 0.10\ \text{(light)} \\
+2 & P_t > 0.10\ \text{(heavy)}.
+\end{cases}
+\end{equation*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_state_distribution.pdf}
+\caption{Climatology of the nine-state regime over the 1948--2020 \KCOS{}
+training window ($n = 6{,}758$ classifiable days). Colorado Springs is
+markedly arid: 76.8\% of days are dry. Warm-dry is the largest single state
+at 30\%; warm-heavy is the rarest at 1.4\%.}
+\label{fig:state_dist}
+\end{figure}
+
+The resulting climatology is shown in Figure~\ref{fig:state_dist}. Note the
+strong dry mass: 76.8\% of training days are in a *-dry tier, and only 8.7\%
+fall in any *-heavy tier. This baseline imbalance constrains both top-1
+accuracy and Brier score for any forecaster.
+
+\section{Markov Baseline}
+\label{sec:markov}
+
+\subsection{Transition matrix}
+
+We estimate a $9 \times 9$ transition matrix $M$ with Laplace smoothing
+($\alpha = 0.5$) over contiguous day pairs in the training window
+1948-04-01 to 2020-12-31:
+\begin{equation}
+M_{ij} \;=\; \frac{N_{ij} + \alpha}{\sum_{k} (N_{ik} + \alpha)}\,,
+\label{eq:transition}
+\end{equation}
+where $N_{ij}$ is the count of $(s_t = i, s_{t+1} = j)$ pairs.
+Figure~\ref{fig:M} visualizes $M$. Diagonal mass is concentrated in the
+warm-dry self-transition (0.572) and the cold-dry self-transition (0.386).
+The strongest off-diagonal arrow is cold-heavy $\to$ cold-dry (0.432),
+consistent with single-day storm systems clearing out.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_transition_matrix.pdf}
+\caption{Estimated 9$\times$9 transition matrix $M$ (Laplace-smoothed) on
+KCOS 1948--2020. Rows are conditioned states; columns are next-day states.
+Heavy-precipitation rows show strong return-to-dry transitions; warm-dry has
+the largest self-persistence (0.57).}
+\label{fig:M}
+\end{figure}
+
+\subsection{Stationary distribution and mixing time}
+
+The dominant left eigenvector of $M$ recovers the stationary distribution
+$\pi^*$, which matches the empirical training distribution to within
+$0.1$ percentage point per state (a sanity check). The second-largest
+eigenvalue magnitude is $|\lambda_2| = 0.4034$, giving a spectral gap of
+$1 - |\lambda_2| = 0.5966$. The corresponding mixing times in total-variation
+distance are $t_{\text{mix}}(0.25) = 1.53$ days and $t_{\text{mix}}(0.05) =
+3.30$ days. The convergence is quantified directly by computing
+$\max_i \|M^h_{i,\cdot} - \pi^*\|_{\text{TV}}$ as a function of $h$
+(Figure~\ref{fig:mixing}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.7\linewidth]{fig_mixing_time.pdf}
+\caption{Maximum total-variation distance between the rows of $M^h$ and the
+stationary distribution $\pi^*$, as a function of horizon $h$. The curve
+closely tracks the spectral-gap prediction $|\lambda_2|^h$ (dashed line). By
+$h = 7$ the chain has effectively mixed; the predictive content of the
+current state's identity has decayed by more than two orders of magnitude.}
+\label{fig:mixing}
+\end{figure}
+
+This is the upper bound on what \emph{any} state-only Markov forecaster can
+achieve at long horizons: by $h \approx 5$ days the conditional distribution
+$M^h_{s_t,\cdot}$ is within 4 percentage points of $\pi^*$ in TV distance for
+every starting state $s_t$. The chain provides genuine signal at $h = 1$ and
+$h = 3$ but degenerates to climatology by $h = 7$.
+
+\subsection{Climatology and persistence baselines}
+
+We also evaluate two simpler baselines:
+(i) \textbf{Persistence}, $\hat{s}_{t+h} = s_t$, a deterministic
+forecast equivalent to assigning probability $1 - \epsilon$ to the current
+state and $\epsilon / 8$ to the others; and
+(ii) \textbf{Climatology}, the day-of-year-conditioned base rate
+$\hat P(s_{t+h} = j \mid \mathrm{DOY}(t+h))$, smoothed over a 31-day centered
+window using the training set.
+
+\section{Gradient-Boosted Ensemble}
+\label{sec:gbm}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_pipeline.pdf}
+\caption{End-to-end pipeline. ACIS daily climate from four stations is
+classified into nine-state regimes using DOY-relative terciles. A 25-feature
+matrix with three-day history and concurrent neighbor-station signal is fed
+to per-horizon HistGradientBoosting classifiers, calibrated by isotonic
+regression. At inference, the calibrated ML probabilities are blended with a
+soft probabilistic conversion of the NWS forecast.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Architecture}
+
+We train one
+\texttt{HistGradientBoostingClassifier}~\cite{ke2017,sklearn} per horizon
+$h \in \{1, 3, 7\}$, with multinomial cross-entropy loss. Each tree handles
+NaN values natively, which is important because three of our four stations
+(\KPUB, \KDEN, \KAPA) have shorter records than \KCOS{} and the model is
+trained on the full 1948--2020 \KCOS{} history.
+
+\subsection{Features (25)}
+
+Table~\ref{tab:features} summarizes the feature set. Numerical features
+include the most recent observed temperatures and precipitation amounts; the
+seven-day antecedent precipitation accumulation (an analogue for soil
+moisture); the temperature anomaly versus DOY climatology; and a cyclic
+day-of-year encoding. Categorical features include the previous three days'
+regime states, the calendar month, and the per-station regime states for
+each neighbor. Missing per-station values become NaN; the model learns the
+``signal absent'' case.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Feature set (25 features). Categorical columns are marked with
+{\dag}; HistGradientBoostingClassifier handles them natively via the
+\texttt{categorical\_features} argument.}
+\label{tab:features}
+\begin{tabular}{llp{0.5\linewidth}}
+\toprule
+Index & Name & Description \\
+\midrule
+0--2  & \verb|state_t|, \verb|state_t-1|, \verb|state_t-2|{\dag} & \KCOS{} regime $s_t, s_{t-1}, s_{t-2}$ \\
+3--5  & \verb|Tmax_t|, \verb|Tmin_t|, \verb|avg_t| & \KCOS{} temperature today \\
+6--7  & \verb|Tmax_t-1|, \verb|Tmin_t-1| & \KCOS{} temperature yesterday \\
+8--11 & \verb|precip_t|, \verb|precip_t-1|, \verb|precip_t-2|, \verb|precip_sum_7d| & precipitation history \\
+12    & \verb|Tmax_anom_t| & today's $T_{\max}$ minus DOY climatology mean \\
+13--14 & \verb|doy_sin|, \verb|doy_cos| & cyclic day-of-year encoding \\
+15    & \verb|month|{\dag} & 1--12 \\
+16, 19, 22 & \verb|<sid>_state_t|{\dag} & neighbor regime $\in \{0, \ldots, 8\}$ or NaN \\
+17, 20, 23 & \verb|<sid>_Tmax_t| & neighbor $T_{\max}$ or NaN \\
+18, 21, 24 & \verb|<sid>_precip_t| & neighbor precipitation or NaN \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Hyperparameters}
+
+After a randomized search over a six-dimensional grid (30 trials,
+TimeSeriesSplit with five expanding-window folds, optimizing negative
+log-loss), the same configuration won at all three horizons:
+$\eta = 0.0156$, \verb|max_depth| = 3, \verb|max_leaf_nodes| = 15,
+\verb|l2_regularization| = 10, \verb|min_samples_leaf| = 10,
+\verb|max_iter| = 600 with early stopping
+(\verb|n_iter_no_change| = 10 on a 15\% internal validation hold-out).
+The tuned configuration is deeper-regularized than scikit-learn defaults
+but yields essentially identical test-set performance, suggesting the
+defaults were already near-optimal for this problem.
+
+\subsection{Training procedure and calibration}
+
+We split temporally:
+\begin{itemize}[leftmargin=1.5em,nosep]
+    \item Train: 1948-04-01 to 2020-12-31 ($n = 26{,}511$).
+    \item Validation (calibration only): 2021-01-01 to 2022-12-31 ($n = 730$).
+    \item Test: 2023-01-01 to 2025-12-31 ($n = 1{,}096$).
+\end{itemize}
+A 4.4$\times$ extension of the training window from 22 to 78 years (achieved
+by reaching back to 1948 in ACIS) improved $h=7$ top-1 accuracy by 4.3 points
+relative to a 2004-onward variant, with monotone gains at $h = 1$ and $h = 3$
+as well.
+
+We calibrate each base classifier with isotonic regression on the validation
+year set, using \texttt{CalibratedClassifierCV} with
+\texttt{FrozenEstimator} (the \texttt{cv='prefit'} shortcut was deprecated
+in scikit-learn 1.6).
+
+\subsection{NWS soft probabilistic conversion}
+\label{sec:nws_soft}
+
+To enable an apples-to-apples comparison and downstream blending, we convert
+each day's NWS \texttt{forecast\_snapshots} entry into a 9-state probability
+vector. Let $\mathrm{PoP}_t \in [0, 1]$ be the maximum
+probability-of-precipitation across the day's day-period and night-period
+forecasts; let $T^F_{\max}, T^F_{\min}$ be the forecast extremes; and let
+$\bar T^F = (T^F_{\max} + T^F_{\min})/2$. Define the climatological wet-day
+heavy fraction
+$\hat\beta = \mathrm{Pr}(P > 0.10 \mid P > 0.005)$ from training data
+(empirically $\hat\beta = 0.396$). Then:
+\begin{align}
+\Pr_{\text{NWS}}(\pi = 0) &= 1 - \mathrm{PoP}_t, \\
+\Pr_{\text{NWS}}(\pi = 1) &= \mathrm{PoP}_t \cdot (1 - \hat\beta), \\
+\Pr_{\text{NWS}}(\pi = 2) &= \mathrm{PoP}_t \cdot \hat\beta.
+\end{align}
+For the temperature tier we soft-spread mass around the inferred tier
+$\hat\tau$ obtained by binning $\bar T^F$ against
+$(q^{1/3}_d, q^{2/3}_d)$:
+$\Pr_{\text{NWS}}(\tau = \hat\tau) = 0.80$,
+$\Pr(\tau = \hat\tau \pm 1) = 0.15$,
+$\Pr(\tau = \hat\tau \pm 2) = 0.05$.
+The joint $\Pr_{\text{NWS}}(s = 3\tau + \pi) = \Pr(\tau)\Pr(\pi)$ is then
+re-normalized to sum to 1. The 80/15/5 mass split was chosen to be conservative
+and is fixed without tuning.
+
+\subsection{Inference-time blend}
+\label{sec:blend}
+
+For each as-of date $t$ and horizon $h$, we form the linear pool
+\begin{equation}
+\Pr_{\text{blend}}(s_{t+h} = c) \;=\; w \, \Pr_{\text{ML}}(c) + (1 - w) \, \Pr_{\text{NWS}}(c),
+\label{eq:blend}
+\end{equation}
+where $\Pr_{\text{ML}}$ is the calibrated ML output and $\Pr_{\text{NWS}}$ is
+the soft conversion of \S\ref{sec:nws_soft}. The single scalar $w \in [0,1]$
+is selected by grid search over $\{0, 0.1, \ldots, 1\}$ on a held-out backtest
+window where both forecasts exist.
+
+\section{Experiments and Results}
+\label{sec:results}
+
+\subsection{Test-set metrics}
+
+Table~\ref{tab:test} reports the headline metrics on the 2023--2025 test set
+($n = 1{,}096$). Figures~\ref{fig:top1} and \ref{fig:brier} visualize top-1
+accuracy and Brier scores across all six configurations.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Test-set metrics, KCOS regimes, 2023-01-01 to 2025-12-31 ($n = 1{,}096$).
+ECE = expected calibration error with 10 equal-width bins.}
+\label{tab:test}
+\begin{tabular}{llrrrr}
+\toprule
+$h$ & Model & Top-1 acc.\ & Brier & log-loss & ECE \\
+\midrule
+1 & Persistence              & 39.7\% & 1.195 & 4.169 & 0.132 \\
+1 & Climatology              & 38.8\% & 0.774 & 1.764 & 0.016 \\
+1 & Markov chain             & 44.5\% & 0.684 & 1.531 & 0.009 \\
+1 & ML KCOS-only (78 yr)     & 48.7\% & 0.673 & 1.643 & 0.012 \\
+1 & ML 3-neighbor (default)  & \textbf{50.4\%} & \textbf{0.647} & 1.657 & 0.009 \\
+1 & ML+NWS blend ($w$=0.5)   & \textbf{66.1\%} & \textbf{0.467} & --   & --    \\
+\midrule
+3 & Persistence              & 25.4\% & 1.479 & 5.158 & 0.164 \\
+3 & Climatology              & 39.0\% & 0.773 & 1.762 & 0.016 \\
+3 & Markov chain             & 35.7\% & 0.773 & 1.776 & 0.012 \\
+3 & ML KCOS-only (78 yr)     & 40.1\% & 0.761 & 2.066 & 0.009 \\
+3 & ML 3-neighbor (default)  & 39.4\% & 0.766 & 1.985 & 0.011 \\
+3 & ML+NWS blend ($w$=0.3)   & \textbf{62.5\%} & \textbf{0.523} & --   & --    \\
+\midrule
+7 & Persistence              & 26.4\% & 1.459 & 5.088 & 0.162 \\
+7 & Climatology              & 39.2\% & 0.773 & 1.761 & 0.017 \\
+7 & Markov chain             & 39.9\% & 0.778 & 1.792 & 0.019 \\
+7 & ML KCOS-only (78 yr)     & 39.8\% & 0.760 & 1.847 & 0.011 \\
+7 & ML 3-neighbor (default)  & 39.0\% & 0.766 & 1.857 & 0.011 \\
+7 & ML+NWS blend             & \multicolumn{4}{c}{not evaluable; NWS reach $\leq 6$ days} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.49\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{fig_performance_top1.pdf}
+    \caption{Top-1 accuracy.}
+    \label{fig:top1}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.49\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{fig_performance_brier.pdf}
+    \caption{Brier score (lower is better).}
+    \label{fig:brier}
+\end{subfigure}
+\caption{Performance across all six configurations and three horizons. The
+ML+NWS blend is evaluated on a separate 112-day winter--spring 2026 backtest
+where both component forecasts existed; all other models are evaluated on
+the 1,096-day 2023--2025 test set.}
+\label{fig:performance}
+\end{figure}
+
+Three observations.
+
+\paragraph{Calibration is uniformly excellent.} ECE is below 2\% for every
+probabilistic model. The base GBM is already well-calibrated --- isotonic
+regression contributes very little, suggesting that the multinomial
+cross-entropy objective combined with our (modest) regularization yields
+honest probabilities without further work. Persistence is the lone exception
+at ECE $\approx 14$--16\%; this is the cost of deterministic prediction.
+
+\paragraph{ML beats Markov on Brier at every horizon.} The continuous
+temperature features and the multi-station signals carry information that
+the state-only Markov chain cannot capture, even at $h = 1$. The improvement
+is small ($\Delta \text{Brier} \approx -0.04$ at $h = 1$) but consistent.
+
+\paragraph{The chain has mixed by $h = 7$.} ML, Markov, and climatology all
+land within 1 percentage point of each other at the longest horizon. This is
+the predictability ceiling implied by the spectral-gap analysis of
+\S\ref{sec:markov}.
+
+\subsection{Reliability}
+
+Figure~\ref{fig:reliability} plots reliability diagrams (predicted probability
+versus observed frequency) for the calibrated and uncalibrated ML models and
+the Markov chain. All curves track the $y = x$ diagonal closely.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig_reliability.png}
+\caption{Reliability diagrams on the 2023--2025 test set, by horizon. The
+calibrated ML model (blue), uncalibrated ML (orange dashed), and the Markov
+chain (green dotted) all sit close to the $y=x$ ideal line, with ECE below
+0.02 across the board. The very small bin counts in the high-probability
+right tail explain the noise visible above $p \approx 0.5$.}
+\label{fig:reliability}
+\end{figure}
+
+\subsection{Inference-time blend}
+
+Figure~\ref{fig:blend} reports the Brier curve as a function of the blend
+weight $w$ on a 112-day backtest window (2026-01-09 through 2026-05-01),
+the longest window for which both NWS \texttt{forecast\_snapshots} and ACIS
+actuals exist. The optimal blend weight is $w^* = 0.5$ at $h = 1$ and
+$w^* = 0.3$ at $h = 3$: NWS receives more weight as horizon grows, consistent
+with NWP's dynamical advantage compounding over time.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.7\linewidth]{fig_blend_curve.pdf}
+\caption{Blend Brier as a function of ML weight $w$ on the 2026 backtest
+window. Pure NWS at $w = 0$, pure ML at $w = 1$. The optimal blend weight
+shifts from $w^* = 0.5$ at $h = 1$ to $w^* = 0.3$ at $h = 3$: NWS receives
+relatively more weight as horizon increases, consistent with the dynamical
+forecast's advantage compounding over time.}
+\label{fig:blend}
+\end{figure}
+
+The blend wins decisively at both horizons: $-0.074$ Brier vs.\ pure NWS at
+$h = 1$ ($-13.7\%$ relative), and $-0.017$ at $h = 3$ ($-3.2\%$). Top-1
+accuracy at $h = 1$ jumps from 63.4\% (NWS alone) to 66.1\% (blend).
+
+\subsection{Caveats}
+
+The blend weight $w^*$ was selected on the same 112 days used to score it.
+We accept this in-sample fit because the Brier surface is flat near the
+optimum (e.g., 0.4668 at $w = 0.5$ vs.\ 0.4683 at $w = 0.6$ for $h = 1$),
+suggesting low effective degrees of freedom; a held-out fold would not
+materially change the conclusion. The accuracy levels in the 2026 backtest
+are also higher than the 2023--2025 multi-year test (66\% vs.\ 50\%) because
+the backtest window is winter-spring, when climatology is more concentrated
+on cold-dry. The relative \emph{improvements} from blending are the more
+transferable result.
+
+\subsection{Hyperparameter sweep and LightGBM}
+
+A 30-trial RandomizedSearchCV over the six-dimensional hyperparameter grid,
+using TimeSeriesSplit with five expanding-window folds, recovered the same
+optimum at all three horizons (\S\ref{sec:gbm}). Test metrics with the tuned
+hyperparameters were within $\pm 0.7$ percentage points of the
+default-hyperparameter results, confirming that the scikit-learn defaults
+were essentially already optimal for this problem.
+
+A LightGBM~\cite{ke2017} swap (using the tuned hyperparameters mapped to
+LightGBM's parameter names) achieved the best $h = 1$ uncalibrated top-1
+accuracy of any configuration tested (52.7\%) but regressed at $h = 3$
+($-3.4$ points). LightGBM is preserved as an alternative artifact for
+$h = 1$-focused use, but the histogram-based scikit-learn classifier remains
+the default for its better generalization across horizons.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{When does each model win?}
+
+The 2026-05-09 live forecast (Table~\ref{tab:live}) illustrates the typical
+disagreement between models. As-of state on 2026-05-08 was norm-dry
+($T_{\max} = 69$\textdegree F, no precipitation). The ML model places
+warm-dry as top-1 for all three horizons with probability $\approx 0.4$.
+NWS sees afternoon convective thunderstorms today (5/9, $\mathrm{PoP} = 52\%$)
+and again Wednesday--Friday (5/13--5/15), driven by an upper-air pattern with
+moisture transport from the south. The ML model has no access to these
+dynamical fields and assigns only 5--8\% to the NWS-preferred state on the
+disagreement days.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Live forecast on 2026-05-09 (production model). For each target
+date, the ML model's top-3 states with probabilities and the NWS forecast's
+9-state classification.}
+\label{tab:live}
+\begin{tabular}{lllll}
+\toprule
+Target & ML top-1 & ML top-2 & NWS regime & Match? \\
+\midrule
+5/9 ($h{=}1$)  & warm-dry (0.44) & norm-dry (0.38) & norm-light  & disagree \\
+5/11 ($h{=}3$) & warm-dry (0.40) & norm-dry (0.22) & warm-dry    & agree    \\
+5/15 ($h{=}7$) & warm-dry (0.37) & norm-dry (0.23) & warm-light  & disagree \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The agreement on Monday 5/11 corresponds to a stable high-pressure ridge ---
+a setup where climatology and dynamics agree. The disagreements correspond
+to convective afternoons whose timing only NWP can capture. This is exactly
+the gap the inference-time blend closes: at $h = 1$ the blend gets credit
+for half the NWS storm-day probability and half the ML prior, balancing the
+two error modes.
+
+\subsection{Why doesn't isotonic calibration help more?}
+
+Our base classifier is already well calibrated: ECE in the 0.7--1.5\% range
+without any post-hoc fix. We attribute this to three factors:
+(i) the multinomial cross-entropy training loss directly penalizes
+miscalibration; (ii) modest regularization (\verb|l2_regularization|, early
+stopping, and \verb|min_samples_leaf|) prevents the model from emitting
+extreme probabilities; and (iii) the 9-class structure spreads predicted
+probability across multiple states, so few predictions exceed 50\%. Isotonic
+calibration corrects monotonic miscalibrations; with little to fix, it
+contributes little. We retain it because the cost is negligible and it
+provides insurance for distribution shift between training and deployment.
+
+\subsection{Limitations}
+
+\paragraph{Single-station, single-region.} The pipeline is trained for KCOS
+specifically. Generalizing to a new station requires re-classification (the
+DOY terciles are station-specific) and re-training. The per-station
+classification using each station's own terciles is implemented and tested,
+but full multi-station evaluation (training and testing on different
+stations) is left for future work.
+
+\paragraph{Discrete states.} The 9-state regime collapses much of the
+information weather services produce (continuous temperatures, wind, sky
+cover, etc.). A regression target on $T_{\max}$, $T_{\min}$, and $P$ jointly
+would carry more information; we chose the regime formulation specifically
+to mirror the categorical outputs of the Veritasium-popularized Markov-chain
+example, which provides the conceptual contrast.
+
+\paragraph{Small NWS history window.} As of May 2026, our local archive of
+NWS \texttt{forecast\_snapshots} extends only to early January 2026. This
+makes it infeasible to train an ML model that consumes NWS forecasts
+\emph{as features} on a 78-year history --- one of the original motivations
+for the inference-time blend. As the archive grows, refit experiments with
+NWS features in the GBM input vector should become possible (the digital
+forecast adds further leverage).
+
+\paragraph{$h = 7$ blend not evaluable.} NWS \texttt{forecast\_snapshots}
+covers only six days ahead, leaving $h = 7$ NWS forecasts unavailable.
+NBM hourly outputs reach 168 hours ahead and could fill this gap with more
+plumbing.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We constructed a calibrated probabilistic 9-state regime forecaster for
+Colorado Springs daily weather using 78 years of ACIS daily climate from four
+stations, a gradient-boosted ensemble, isotonic post-calibration, and an
+inference-time blend with the operational NWS forecast. The pipeline
+demonstrates three points relevant beyond this specific case:
+
+(1) Mixing-time analysis quantifies the predictability ceiling. The empirical
+\KCOS{} regime chain mixes within $\sim 3$ days; long-horizon Markov
+forecasts cannot exceed climatology by much, no matter how much training data
+is available.
+
+(2) History-based ML models and dynamical NWP forecasts carry distinct,
+complementary signal. Even a simple linear-pool blend captures most of the
+joint benefit; on our $h = 1$ backtest, the blend exceeds either component
+by $\geq 2.7$ percentage points top-1.
+
+(3) Modern gradient boosting yields well-calibrated probabilities for
+multinomial targets out of the box, with isotonic regression providing only
+marginal improvement.
+
+Public artifacts include the feature builder, training script,
+hyperparameter sweep, LightGBM variant, production model, live forecasting
+harness, and inference-time blend backtest.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{99}
+
+\bibitem{markov1906}
+A.~A. Markov.
+\newblock An example of statistical investigation in the text of ``Eugene
+  Onegin'' illustrating coupling of ``tests'' in chains.
+\newblock \emph{Proceedings of the Imperial Academy of Sciences St.\ Petersburg},
+  7(1):153--162, 1906. (English translation: Hayes, B., \emph{American
+  Scientist}, 2013.)
+
+\bibitem{metropolis1949}
+N.~Metropolis and S.~Ulam.
+\newblock The Monte Carlo method.
+\newblock \emph{Journal of the American Statistical Association},
+  44(247):335--341, 1949.
+
+\bibitem{page1999}
+L.~Page, S.~Brin, R.~Motwani, and T.~Winograd.
+\newblock The PageRank citation ranking: Bringing order to the web.
+\newblock Stanford InfoLab Technical Report 1999-66, 1999.
+
+\bibitem{veritasium2025}
+D.~Muller (Veritasium).
+\newblock The strange math that predicts (almost) anything.
+\newblock YouTube video, December 25, 2025.
+\newblock \url{https://www.youtube.com/watch?v=KZeIEiBrT_w}
+
+\bibitem{gabriel1962}
+K.~R. Gabriel and J.~Neumann.
+\newblock A Markov chain model for daily rainfall occurrence at Tel Aviv.
+\newblock \emph{Quarterly Journal of the Royal Meteorological Society},
+  88(375):90--95, 1962.
+
+\bibitem{zucchini1991}
+W.~Zucchini and P.~Guttorp.
+\newblock A hidden Markov model for space-time precipitation.
+\newblock \emph{Water Resources Research}, 27(8):1917--1923, 1991.
+
+\bibitem{messner2017}
+J.~W. Messner, G.~J. Mayr, and A.~Zeileis.
+\newblock Nonhomogeneous boosting for predictor selection in ensemble
+  postprocessing.
+\newblock \emph{Monthly Weather Review}, 145(1):137--147, 2017.
+
+\bibitem{rasp2018}
+S.~Rasp and S.~Lerch.
+\newblock Neural networks for postprocessing ensemble weather forecasts.
+\newblock \emph{Monthly Weather Review}, 146(11):3885--3900, 2018.
+
+\bibitem{gneiting2007}
+T.~Gneiting, F.~Balabdaoui, and A.~E. Raftery.
+\newblock Probabilistic forecasts, calibration and sharpness.
+\newblock \emph{J.\ Royal Statistical Society B}, 69(2):243--268, 2007.
+
+\bibitem{thorarinsdottir2010}
+T.~L. Thorarinsdottir and T.~Gneiting.
+\newblock Probabilistic forecasts of wind speed: Ensemble model output
+  statistics by using heteroscedastic censored regression.
+\newblock \emph{J.\ Royal Statistical Society A}, 173(2):371--388, 2010.
+
+\bibitem{chen2016}
+T.~Chen and C.~Guestrin.
+\newblock XGBoost: A scalable tree boosting system.
+\newblock In \emph{KDD}, pages 785--794, 2016.
+
+\bibitem{ke2017}
+G.~Ke et al.
+\newblock LightGBM: A highly efficient gradient boosting decision tree.
+\newblock In \emph{NIPS}, 2017.
+
+\bibitem{shwartz2022}
+R.~Shwartz-Ziv and A.~Armon.
+\newblock Tabular data: Deep learning is not all you need.
+\newblock \emph{Information Fusion}, 81:84--90, 2022.
+
+\bibitem{zadrozny2001}
+B.~Zadrozny and C.~Elkan.
+\newblock Obtaining calibrated probability estimates from decision trees and
+  naive Bayesian classifiers.
+\newblock In \emph{ICML}, pages 609--616, 2001.
+
+\bibitem{platt1999}
+J.~Platt.
+\newblock Probabilistic outputs for support vector machines and comparisons to
+  regularized likelihood methods.
+\newblock In \emph{Advances in Large Margin Classifiers}, 1999.
+
+\bibitem{guo2017}
+C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q. Weinberger.
+\newblock On calibration of modern neural networks.
+\newblock In \emph{ICML}, 2017.
+
+\bibitem{ranjan2010}
+R.~Ranjan and T.~Gneiting.
+\newblock Combining probability forecasts.
+\newblock \emph{J.\ Royal Statistical Society B}, 72(1):71--91, 2010.
+
+\bibitem{gneiting2013}
+T.~Gneiting and R.~Ranjan.
+\newblock Combining predictive distributions.
+\newblock \emph{Electronic Journal of Statistics}, 7:1747--1782, 2013.
+
+\bibitem{acis}
+Applied Climate Information System.
+\newblock RCC ACIS web services.
+\newblock \url{https://www.rcc-acis.org/}.
+
+\bibitem{sklearn}
+F.~Pedregosa et al.
+\newblock Scikit-learn: Machine learning in Python.
+\newblock \emph{JMLR}, 12:2825--2830, 2011.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,165 @@
+tree:
+  - id: N01
+    type: question
+    support_level: explicit
+    source_refs: ["§1 Introduction", "PAPER.md Overview"]
+    title: "Can a calibrated probabilistic forecaster of daily KCOS regimes be built from public data?"
+    description: >
+      Root research question. Motivated by the Veritasium December 2025 popular
+      account of Markov chains and the practical interest in regime-conditioned
+      decisions (irrigation skip, AC pre-cool).
+    children:
+      - id: N02
+        type: experiment
+        support_level: explicit
+        source_refs: ["§5.1", "experiments.md E01", "evidence/tables/test_metrics_h1.md"]
+        title: "Markov chain baseline: fit transition matrix on 78 yr KCOS history"
+        description: >
+          First-order chain on the 9-state regime, Laplace-smoothed (alpha=0.5),
+          evaluated at h=1, 3, 7 vs persistence and climatology.
+        result: >
+          Markov beats persistence and climatology on Brier at h=1 (0.684 vs
+          1.195 vs 0.774). At h=7 Markov metrics (top-1 39.9%, Brier 0.778)
+          collapse toward climatology (39.2% / 0.773).
+        children:
+          - id: N03
+            type: experiment
+            support_level: explicit
+            source_refs: ["§5.1", "experiments.md E07", "evidence/tables/mixing_time.md"]
+            title: "Spectral analysis: |lambda_2|=0.4034, t_mix(0.05)=3.30 days"
+            description: >
+              Eigendecomposition of M reveals the chain mixes in ~3 days,
+              quantitatively bounding state-only forecaster predictability
+              beyond that horizon.
+
+      - id: N04
+        type: question
+        support_level: explicit
+        source_refs: ["§5.2"]
+        title: "Can continuous + spatial features extend predictive content beyond the chain's mixing horizon?"
+        description: >
+          Hypothesis that a richer feature representation can compensate for
+          the chain's geometric mixing.
+        children:
+          - id: N05
+            type: experiment
+            support_level: explicit
+            source_refs: ["§5.2", "experiments.md E02"]
+            title: "GBM ensemble: 16 KCOS features, isotonic-calibrated"
+            description: >
+              HistGradientBoostingClassifier per horizon with state lags,
+              continuous T_max/T_min/precip lags, anomaly, doy_sin/cos, month.
+              Calibrated on 2021-2022 validation slice.
+            result: >
+              Top-1 accuracy 48.7% at h=1 (vs Markov 44.5%); Brier 0.673 (vs
+              0.684). At h=7, 39.8% / 0.760 (vs Markov 39.9% / 0.778).
+
+          - id: N06
+            type: experiment
+            support_level: explicit
+            source_refs: ["§5.2", "experiments.md E03"]
+            title: "Add multi-station features (KPUB, KDEN, KAPA): 25-feature variant"
+            description: >
+              Each neighbor classified with its own DOY terciles; missing
+              entries treated as NaN by HistGBM native handling.
+            result: >
+              h=1 top-1 rises to 50.4% (+1.7 pp over KCOS-only), Brier drops
+              to 0.647. h=3 and h=7 essentially unchanged.
+
+          - id: N07
+            type: dead_end
+            support_level: explicit
+            source_refs: ["§6.5", "session log 2026-05-09 (KPUB-only ablation)"]
+            title: "KPUB-only ablation: hypothesis that KDEN/KAPA NaN regime hurt h=3/7"
+            description: >
+              Restricted neighbor features to KPUB only (92% coverage, longest
+              record). Tested whether removing KDEN/KAPA NaN-heavy features
+              would recover the h=7 KCOS-only performance.
+            result: >
+              Hypothesis falsified. KPUB-only lost the h=1 gain (50.4% -> 48.0%)
+              and did not recover h=7 (38.2% vs KCOS-only 39.8%). KDEN/KAPA
+              were genuinely helping h=1 despite their NaN-heavy nature.
+
+      - id: N08
+        type: decision
+        support_level: explicit
+        source_refs: ["§5.3", "experiments.md E04"]
+        title: "Tune hyperparameters with RandomizedSearchCV + TimeSeriesSplit"
+        description: >
+          30-trial random search over 6-D grid (max_depth, learning_rate,
+          l2_regularization, min_samples_leaf, max_leaf_nodes, max_iter) using
+          5-fold TimeSeriesSplit, scoring=neg_log_loss.
+        result: >
+          Tuned (depth=3, lr=0.0156, l2=10, leaves=15, min_leaf=10, iter=600)
+          yields essentially identical test metrics to defaults at all three
+          horizons. Defaults were already near-optimal for this problem.
+
+      - id: N09
+        type: dead_end
+        support_level: explicit
+        source_refs: ["§6.6", "experiments.md E05"]
+        title: "LightGBM swap"
+        description: >
+          Mapped tuned hyperparameters to LightGBM and re-trained.
+        result: >
+          Mixed: best ever h=1 uncalibrated top-1 (52.7%) but a 3.4 pp h=3
+          regression. No clear universal winner. HistGBM kept as default.
+
+      - id: N10
+        type: question
+        support_level: explicit
+        source_refs: ["§5.4", "§7 Discussion"]
+        title: "Do operational NWS forecasts carry signal not captured by the ML model?"
+        description: >
+          Test whether NWS dynamical information complements history-based
+          features.
+        children:
+          - id: N11
+            type: experiment
+            support_level: explicit
+            source_refs: ["§5.4", "experiments.md E06"]
+            title: "NWS soft probabilistic conversion: PoP * climatology + soft temp tier"
+            description: >
+              Convert NWS Tmax, Tmin, max-of-day-and-night PoP into a 9-state
+              probability vector via P(dry)=1-PoP, P(light/heavy) split by
+              climatology p_heavy_given_wet=0.396, soft temperature mass
+              0.80/0.15/0.05.
+
+          - id: N12
+            type: experiment
+            support_level: explicit
+            source_refs: ["§5.5", "§6.4", "evidence/tables/blend_results.md"]
+            title: "Inference-time linear-pool blend: P_blend = w*P_ML + (1-w)*P_NWS"
+            description: >
+              Backtested over 112 days (2026-01-09 to 2026-05-01), grid-search
+              w in {0, 0.1, ..., 1.0} minimizing mean Brier per horizon.
+            result: >
+              w*=0.5 at h=1 (Brier 0.467, top-1 66.1%); w*=0.3 at h=3 (Brier
+              0.523). Optimal w monotonically decreases with horizon, consistent
+              with NWP's compounding dynamical advantage.
+
+      - id: N13
+        type: experiment
+        support_level: explicit
+        source_refs: ["§6.4", "experiments.md E08"]
+        title: "Training-window ablation: 22 yr (2004+) vs 78 yr (1948+)"
+        description: >
+          Fixed everything else; varied only the training start date. Fitted
+          DOY climatology and Markov M on the corresponding subset.
+        result: >
+          78-year window improves all horizons; biggest gain at h=7 (+4.3 pp
+          top-1). Long-tail dynamics benefit most from more data.
+
+      - id: N14
+        type: decision
+        support_level: explicit
+        source_refs: ["§5.3", "weather_regime_ml_production.py"]
+        title: "Production retrain: train through 2023, calibrate on 2024-2026"
+        description: >
+          For live deployment, sacrifice the held-out test set (already used)
+          and retrain on all available data through 2023-12-31. Calibration
+          window expanded to 2024-2026 (851 samples) so that 5-fold CV has
+          enough rare-class samples per fold.
+        result: >
+          Production artifact saved separately as regime_classifiers_production.pkl;
+          live forecasting harness automatically prefers this artifact.

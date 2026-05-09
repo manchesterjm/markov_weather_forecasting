@@ -1,0 +1,35 @@
+# Environment
+
+- **Python**: 3.13.7 (Windows install at `D:\Python313`)
+- **Framework**: scikit-learn 1.8.0 (HistGradientBoostingClassifier, CalibratedClassifierCV, FrozenEstimator, TimeSeriesSplit, RandomizedSearchCV)
+- **Optional alternative**: lightgbm 4.6.0 (LGBMClassifier; used in the swap experiment)
+- **Hardware**: Intel Core i9-14900KF, 32 GB DDR5 RAM, no GPU required (gradient boosting on 26,500 samples × 25 features fits in seconds on a single CPU thread; n_jobs=-1 used for the hyperparameter sweep)
+- **Operating system**: Windows 11 Pro; some scripts run from WSL Ubuntu 24.04 with WSL paths translated via `D:\` mounts at `/mnt/d/`.
+- **Key dependencies**:
+  - numpy 2.4.4
+  - scipy 1.17.1
+  - scikit-learn 1.8.0
+  - pandas 3.0.2
+  - matplotlib 3.10.9
+  - requests 2.33.1
+  - lightgbm 4.6.0 (optional)
+  - threadpoolctl 3.6.0
+- **Data sources**:
+  - ACIS daily climate via `https://data.rcc-acis.org/StnData` (no API key required)
+  - NWS API archived locally in `D:\Scripts\weather_data\weather.db` (SQLite, WAL mode); table `forecast_snapshots` covers 2026-01-03 onwards.
+- **Cache layout**:
+  - `D:\Scripts\weather_data\kcos_daily_acis.json` (~28,500 days)
+  - `D:\Scripts\weather_data\kpub_daily_acis.json`, `kden_daily_acis.json`, `kapa_daily_acis.json` (per-station)
+  - `D:\Scripts\weather_data\regime_classifiers.pkl` (default test-evaluated artifact)
+  - `D:\Scripts\weather_data\regime_classifiers_production.pkl` (production artifact for live forecasting)
+  - Plus six historical artifacts: `regime_classifiers_kcos_only.pkl`, `regime_classifiers_kpub_kden_kapa.pkl`, `regime_classifiers_kpub_only.pkl`, `regime_classifiers_pre_tune.pkl`, `regime_classifiers_lgbm.pkl`
+- **Random seeds**:
+  - `random_state=42` for HistGradientBoostingClassifier and RandomizedSearchCV
+  - No additional NumPy or Python global seeding (deterministic enough for tabular GBM)
+- **Wall time on reference hardware**:
+  - ACIS fetch: ~3-5 s per station for 78-year history (network bound)
+  - State classification: < 1 s for 28,500 days
+  - Markov fit + spectral analysis: < 1 s
+  - GBM training (one horizon): 5-15 s
+  - Hyperparameter sweep (3 horizons × 30 trials × 5 folds, n_jobs=-1): ~67 s total
+  - LightGBM training: comparable to HistGBM
